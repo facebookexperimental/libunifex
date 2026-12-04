@@ -293,6 +293,9 @@ struct _unsafe_cb_base {
 };
 
 struct _safe_cb_base {
+  // Strong references are held by the operation until it finishes and by each
+  // safe callback while it executes; releasing the last one completes the
+  // operation (see _op::_completer).
   using holder = std::shared_ptr<void*>;
 
   struct ptr {
@@ -304,7 +307,6 @@ struct _safe_cb_base {
     operator bool() const noexcept { return ptr_ != nullptr; }
 
     holder ptr_;
-    _safe_cb_base* self{nullptr};
   };
 
   explicit _safe_cb_base(const holder& holder) noexcept : weak_(holder) {}
@@ -313,10 +315,9 @@ struct _safe_cb_base {
 
   void* opaque() noexcept { return this; }
 
-  static ptr from_opaque(void* o) noexcept {
+  static _safe_cb_base& from_opaque(void* o) noexcept {
     UNIFEX_ASSERT(o != nullptr);
-    auto* self{reinterpret_cast<_safe_cb_base*>(o)};
-    return ptr{self->weak_.lock(), self};
+    return *reinterpret_cast<_safe_cb_base*>(o);
   }
 
   std::weak_ptr<void*> weak_;
@@ -363,22 +364,20 @@ void _opaque_safe_cb<Fallback, Args...>::callback(void* o, Args... args) {
   static constexpr bool nothrow_body{noexcept(
       UNIFEX_DECLVAL(Op).body(UNIFEX_DECLVAL(Event), UNIFEX_DECLVAL(Args)...))};
 
-  auto ptr{from_opaque(o)};
+  auto& self{static_cast<_opaque_safe_cb&>(from_opaque(o))};
 
-  if (ptr &&
+  if (auto ptr = self.get(); ptr &&
       ptr.template op<Op>()->template callback_impl<nothrow_body, Event>(
           std::forward<Args>(args)...)) {
     return;
   }
 
+  // As in _callback::operator(), the fallback runs without holding a strong
+  // reference so that it cannot delay completion of the operation.
   if constexpr (std::is_pointer_v<Fallback>) {
-    UNIFEX_ASSERT(ptr.self != nullptr);
-    (*static_cast<_opaque_safe_cb*>(ptr.self)->fallback_)(
-        std::forward<Args>(args)...);
+    (*self.fallback_)(std::forward<Args>(args)...);
   } else if constexpr (!std::is_same_v<Fallback, _do_nothing>) {
-    UNIFEX_ASSERT(ptr.self != nullptr);
-    std::move(static_cast<_opaque_safe_cb*>(ptr.self)->fallback_)(
-        std::forward<Args>(args)...);
+    std::move(self.fallback_)(std::forward<Args>(args)...);
   }
 }
 
@@ -398,6 +397,9 @@ public:
     , fallback_(std::forward<Fallback>(fallback)) {}
 
   void operator()(Args... args) const noexcept {
+    // For safe callbacks, ptr holds a strong reference that keeps the
+    // operation from completing (and being destroyed) until callback_impl()
+    // has released the lock; it is released before the fallback runs.
     if (auto ptr = this->get()) {
       if (ptr.template op<Op>()->template callback_impl<nothrow_body, Event>(
               std::forward<Args>(args)...)) {
@@ -514,6 +516,7 @@ struct _lockable_state
 template <typename Op>
 struct _stop_callback {
   void operator()() const noexcept {
+    _safe_cb_base::holder holder;
     bool completed{false};
 
     {
@@ -525,29 +528,16 @@ struct _stop_callback {
 
       if (op_.state_.not_started()) {
         op_.set_done();
-        return;  // op_.start_impl() will call op_.complete()
-      } else {
-        const _event<_event_type::stop> event{};
-        if constexpr (Op::nothrow_on_stop()) {
-          op_.body(event);
-        } else {
-          UNIFEX_TRY {
-            op_.body(event);
-          }
-          UNIFEX_CATCH(...) {
-            op_.set_error(std::current_exception());
-          }
-        }
+        return;  // op_.start_impl() will complete the operation
       }
 
-      completed = op_.state_.completed();
-      if (completed) {
-        op_.safe_cb_holder_.reset();
-      }
+      op_.template invoke_body<Op::nothrow_on_stop()>(
+          _event<_event_type::stop>{});
+      completed = op_.claim_completion(holder);
     }
 
     if (completed) {
-      op_.complete();
+      op_.complete_after_callbacks(std::move(holder));
     }
   }
 
@@ -605,6 +595,12 @@ public:
     , body_(std::forward<Body>(body)) {}
 
   ~_op() noexcept {
+    if (safe_cb_holder_ != nullptr) {
+      // Destroyed before completion (a bug in user code): releasing the last
+      // reference must not complete the destroyed operation.
+      *safe_cb_holder_ = nullptr;
+    }
+
     if constexpr (Tr::sends_done) {
       if (state_.phase_ == _state::started) {
         // Should not happen, but possible due to bugs in user code
@@ -745,52 +741,40 @@ private:
   }
 
   friend void tag_invoke(tag_t<start>, _op& self) noexcept {
-    bool completed{false};
-
-    if constexpr (nothrow_on_start()) {
-      completed = self.start_impl();
-    } else {
-      UNIFEX_TRY {
-        completed = self.start_impl();
-      }
-      UNIFEX_CATCH(...) {
-        auto guard{self.lock()};
-        self.set_error(std::current_exception());
-        self.safe_cb_holder_.reset();
-        completed = true;
-      }
-    }
-
-    if (completed) {
-      self.complete();
-    }
+    self.start_impl();
   }
 
   auto lock() noexcept { return state_.lock(lock_factory_, ctx_, state_); }
 
-  bool start_impl() noexcept(nothrow_on_start()) {
+  void start_impl() noexcept {
     if constexpr (Tr::sends_done) {
       stop_.construct(
           get_stop_token(receiver_.get_receiver()), _stop_callback<_op>{*this});
     }
 
-    auto guard{lock()};
-    state_.set_started();
+    _safe_cb_base::holder holder;
+    bool completed{false};
 
-    if (!state_.finished()) {
-      // Did not stop before start
-      body(_event<_event_type::start>{});
+    {
+      auto guard{lock()};
+      state_.set_started();
+
+      if (!state_.finished()) {
+        // Did not stop before start
+        invoke_body<nothrow_on_start()>(_event<_event_type::start>{});
+      }
+
+      completed = claim_completion(holder);
     }
 
-    auto completed = state_.completed();
     if (completed) {
-      safe_cb_holder_.reset();
+      complete_after_callbacks(std::move(holder));
     }
-    return completed;
   }
 
   template <bool Noexcept, typename Event, typename... Args>
   bool callback_impl(Args&&... args) noexcept {
+    _safe_cb_base::holder holder;
     bool completed{false};
 
     {
@@ -799,28 +783,56 @@ private:
         return false;
       }
 
-      if constexpr (Noexcept) {
-        body(Event{}, std::forward<Args>(args)...);
-      } else {
-        UNIFEX_TRY {
-          body(Event{}, std::forward<Args>(args)...);
-        }
-        UNIFEX_CATCH(...) {
-          set_error(std::current_exception());
-        }
-      }
-
-      completed = state_.completed();
-      if (completed) {
-        safe_cb_holder_.reset();
-      }
+      invoke_body<Noexcept>(Event{}, std::forward<Args>(args)...);
+      completed = claim_completion(holder);
     }
 
     if (completed) {
-      complete();
+      complete_after_callbacks(std::move(holder));
     }
 
     return true;
+  }
+
+  // Must be called under the lock: an exception escaping the body completes
+  // the operation with an error in the same critical section, so that no
+  // other event can observe it unfinished in between.
+  template <bool Noexcept, typename Event, typename... Args>
+  void invoke_body(Event evt, Args&&... args) noexcept {
+    if constexpr (Noexcept) {
+      body(evt, std::forward<Args>(args)...);
+    } else {
+      UNIFEX_TRY {
+        body(evt, std::forward<Args>(args)...);
+      }
+      UNIFEX_CATCH(...) {
+        set_error(std::current_exception());
+      }
+    }
+  }
+
+  // Must be called under the lock. Returns true exactly once: in the outermost
+  // critical section that observes the operation finished. The operation's own
+  // reference to the safe callback holder is then moved into `holder` and the
+  // caller must pass it to complete_after_callbacks() after unlocking.
+  bool claim_completion(_safe_cb_base::holder& holder) noexcept {
+    if (!state_.completed()) {
+      return false;
+    }
+    holder = std::move(safe_cb_holder_);
+    return true;
+  }
+
+  // Must be called without the lock. Safe callbacks still executing on other
+  // threads (possibly waiting for the lock) hold their own references: the
+  // operation is completed by whichever thread releases the last one, here or
+  // in a callback as soon as it leaves the lock.
+  void complete_after_callbacks(_safe_cb_base::holder&& holder) noexcept {
+    if (holder == nullptr) {
+      complete();
+    } else {
+      holder.reset();
+    }
   }
 
   void complete() noexcept {
@@ -830,18 +842,34 @@ private:
     receiver_.complete();
   }
 
+  // Owned by the shared state of the safe callback holder; completes the
+  // operation when the last strong reference is released.
+  struct _completer {
+    explicit _completer(_op* op) noexcept : op_(op) {}
+
+    _completer(_completer&&) = delete;
+
+    ~_completer() {
+      if (op_ != nullptr) {
+        static_cast<_op*>(op_)->complete();
+      }
+    }
+
+    void* op_;
+  };
+
   const _safe_cb_base::holder& safe_cb_holder() noexcept {
     if (safe_cb_holder_ == nullptr) {
-      safe_cb_holder_ = std::make_shared<void*>(this);
+      auto completer{std::make_shared<_completer>(this)};
+      safe_cb_holder_ = _safe_cb_base::holder{completer, &completer->op_};
     }
     return safe_cb_holder_;
   }
 
   state_t state_;
-  // Declared after state_ so it is destroyed first. Also explicitly reset
-  // under the lock in every completion path, ensuring that safe callbacks
-  // arriving after the sender has completed see an expired weak_ptr and
-  // never touch the (possibly destroyed) operation state.
+  // Points at _completer::op_. Released at the point of completion (see
+  // claim_completion()), so that safe callbacks arriving afterwards fail to
+  // lock their weak_ptr and never touch the (possibly destroyed) operation.
   _safe_cb_base::holder safe_cb_holder_{nullptr};
 
   UNIFEX_NO_UNIQUE_ADDRESS receiver_wrapper_t receiver_;
