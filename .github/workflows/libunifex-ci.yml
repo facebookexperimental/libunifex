@@ -506,9 +506,9 @@ jobs:
       shell: bash
       working-directory: ${{ env.HOME }}
       run: |
-        wget https://apt.llvm.org/llvm.sh
-        chmod +x llvm.sh
-        sudo ./llvm.sh 18
+        sudo add-apt-repository -y universe
+        sudo apt-get update
+        sudo apt-get install -y clang-18 libclang-rt-18-dev
 
     - name: Install Clang 19
       id: install_clang_19
@@ -516,9 +516,9 @@ jobs:
       shell: bash
       working-directory: ${{ env.HOME }}
       run: |
-        wget https://apt.llvm.org/llvm.sh
-        chmod +x llvm.sh
-        sudo ./llvm.sh 19
+        sudo add-apt-repository -y universe
+        sudo apt-get update
+        sudo apt-get install -y clang-19 libclang-rt-19-dev
 
     - name: Install Clang 20
       id: install_clang_20
@@ -526,9 +526,9 @@ jobs:
       shell: bash
       working-directory: ${{ env.HOME }}
       run: |
-        wget https://apt.llvm.org/llvm.sh
-        chmod +x llvm.sh
-        sudo ./llvm.sh 20
+        sudo add-apt-repository -y universe
+        sudo apt-get update
+        sudo apt-get install -y clang-20 libclang-rt-20-dev
 
     - name: Install GCC 11
       id: install_gcc_11
