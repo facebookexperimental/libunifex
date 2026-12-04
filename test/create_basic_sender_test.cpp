@@ -20,11 +20,19 @@
 
 #  include <unifex/async_scope.hpp>
 #  include <unifex/create_basic_sender.hpp>
+#  include <unifex/inplace_stop_token.hpp>
 #  include <unifex/let_value_with_stop_source.hpp>
 #  include <unifex/single_thread_context.hpp>
 #  include <unifex/stop_when.hpp>
 #  include <unifex/sync_wait.hpp>
 #  include <unifex/timed_single_thread_context.hpp>
+
+#  include <atomic>
+#  include <functional>
+#  include <memory>
+#  include <mutex>
+#  include <optional>
+#  include <thread>
 
 #  include <gtest/gtest.h>
 
@@ -650,6 +658,539 @@ TEST_F(create_basic_sender_test, concurrent_callback_and_stop) {
            })),
         schedule_after(timer.get_scheduler(), 1ms)));
   }
+}
+#  endif
+
+namespace {
+
+// Lock for the operation that lets a test see which threads are waiting for or
+// holding it, and run hooks around acquisition and release.
+struct observable_lock {
+  class guard {
+  public:
+    explicit guard(observable_lock& lock) noexcept : lock_(lock) {
+      if (lock_.before_lock) {
+        lock_.before_lock();
+      }
+      ++lock_.waiting_;
+      lock_.mutex_.lock();
+      ++lock_.holding_;
+      --lock_.waiting_;
+      if (lock_.after_lock) {
+        lock_.after_lock();
+      }
+    }
+
+    guard(guard&&) = delete;
+
+    ~guard() {
+      --lock_.holding_;
+      lock_.mutex_.unlock();
+      if (lock_.after_unlock) {
+        lock_.after_unlock();
+      }
+    }
+
+  private:
+    observable_lock& lock_;
+  };
+
+  auto factory() noexcept {
+    return [this]() noexcept {
+      return guard{*this};
+    };
+  }
+
+  // Threads waiting for or holding the lock. An acquiring thread increments
+  // holding_ before decrementing waiting_, so reading waiting_ first never
+  // misses it.
+  [[nodiscard]] int busy() const noexcept {
+    const int waiting{waiting_.load()};
+    return waiting + holding_.load();
+  }
+
+  // Returns once another thread is committed to blocking on the lock held by
+  // the caller.
+  void wait_for_waiter() const noexcept {
+    while (waiting_.load() == 0) {
+      std::this_thread::yield();
+    }
+  }
+
+  // Run by every thread that uses the lock.
+  std::function<void()> before_lock, after_lock, after_unlock;
+
+private:
+  std::recursive_mutex mutex_;
+  std::atomic<int> waiting_{0}, holding_{0};
+};
+
+void wait_for(const std::atomic<bool>& flag) noexcept {
+  while (!flag) {
+    std::this_thread::yield();
+  }
+}
+
+struct race_context {
+  enum class signal { none, value, error, done };
+
+  observable_lock lock;
+  inplace_stop_source stop_source;
+
+  std::atomic<int> completions{0};
+  signal last{signal::none};
+  std::exception_ptr error;
+  std::thread::id thread;
+  // Threads waiting for or holding `lock` when the receiver was completed.
+  int busy{-1};
+  // Set once the receiver has returned from its first completion.
+  std::atomic<bool> settled{false};
+
+  std::function<void()> on_complete;
+
+  // Completion may be asynchronous, e.g. with scheduler affinity.
+  void wait_for_completion() const noexcept {
+    while (!settled) {
+      std::this_thread::yield();
+    }
+  }
+};
+
+struct race_receiver {
+  void set_value() noexcept { complete(race_context::signal::value); }
+
+  void set_error(std::exception_ptr error) noexcept {
+    ctx_->error = std::move(error);
+    complete(race_context::signal::error);
+  }
+
+  void set_done() noexcept { complete(race_context::signal::done); }
+
+  friend inplace_stop_token
+  tag_invoke(tag_t<get_stop_token>, const race_receiver& r) noexcept {
+    return r.ctx_->stop_source.get_token();
+  }
+
+  void complete(race_context::signal signal) noexcept {
+    // on_complete() destroys this receiver along with the operation state
+    auto* ctx{ctx_};
+    ctx->last = signal;
+    ctx->thread = std::this_thread::get_id();
+    ctx->busy = ctx->lock.busy();
+    if (++ctx->completions == 1) {
+      ctx->on_complete();
+      ctx->settled = true;
+    }
+  }
+
+  race_context* ctx_;
+};
+
+struct affine_race_receiver : race_receiver {
+  using scheduler_t =
+      decltype(UNIFEX_DECLVAL(single_thread_context&).get_scheduler());
+
+  friend scheduler_t
+  tag_invoke(tag_t<get_scheduler>, const affine_race_receiver& r) noexcept {
+    return r.scheduler_;
+  }
+
+  scheduler_t scheduler_;
+};
+
+// Owns the operation state and, like a parent operation would, destroys it as
+// soon as the receiver is completed. Heap allocated so that ASAN can detect any
+// access after destruction.
+template <typename Sender, typename Receiver = race_receiver>
+class race_op {
+  using op_t = connect_result_t<Sender, Receiver>;
+
+public:
+  race_op(Sender&& sender, race_context& ctx)
+    : race_op(std::forward<Sender>(sender), race_receiver{&ctx}, ctx) {}
+
+  race_op(Sender&& sender, Receiver receiver, race_context& ctx)
+    : op_(new op_t(
+          connect(std::forward<Sender>(sender), std::move(receiver)))) {
+    ctx.on_complete = [this] {
+      op_.reset();
+    };
+  }
+
+  race_op(race_op&&) = delete;
+
+  void start() noexcept { unifex::start(*op_); }
+
+private:
+  std::unique_ptr<op_t> op_;
+};
+
+struct no_context {
+  auto operator()() const noexcept { return std::tuple{}; }
+};
+
+}  // namespace
+
+// A safe callback blocked on the lock while stop() completes the sender keeps
+// the operation state alive; whoever releases it last completes the receiver.
+// Here the callback is held in the lock until the stop has released it.
+TEST_F(create_basic_sender_test, safe_callback_racing_stop_defers_completion) {
+  race_context ctx;
+  std::function<void()> callback;
+  std::thread callback_thread;
+  std::atomic<bool> stop_returned{false};
+
+  ctx.lock.after_lock = [&, stop_thread{std::this_thread::get_id()}] {
+    if (std::this_thread::get_id() != stop_thread) {
+      wait_for(stop_returned);
+    }
+  };
+
+  race_op race{
+      create_basic_sender<>(
+          [&](auto event, auto& op) {
+            if constexpr (event.is_start) {
+              callback = safe_callback<>(op);
+            } else if constexpr (event.is_callback) {
+              op.set_value();
+            } else if constexpr (event.is_stop) {
+              callback_thread = std::thread{callback};
+              ctx.lock.wait_for_waiter();
+              op.set_done();
+            }
+          },
+          no_context{},
+          ctx.lock.factory()),
+      ctx};
+
+  race.start();
+  ctx.stop_source.request_stop();
+  stop_returned = true;
+  const auto callback_thread_id{callback_thread.get_id()};
+  callback_thread.join();
+
+  EXPECT_EQ(1, ctx.completions);
+  EXPECT_EQ(race_context::signal::done, ctx.last);
+  EXPECT_EQ(0, ctx.busy);
+  EXPECT_EQ(callback_thread_id, ctx.thread);
+}
+
+// Same race, but the callback leaves before the stop releases the operation:
+// the stop then completes the receiver.
+TEST_F(
+    create_basic_sender_test,
+    safe_callback_racing_stop_released_first_completes_on_stop_thread) {
+  race_context ctx;
+  std::function<void()> callback;
+  std::thread callback_thread;
+  std::atomic<bool> stopping{false}, callback_returned{false};
+
+  // Delays the stop between unlocking and releasing the operation.
+  ctx.lock.after_unlock = [&, stop_thread{std::this_thread::get_id()}] {
+    if (stopping && std::this_thread::get_id() == stop_thread) {
+      wait_for(callback_returned);
+    }
+  };
+
+  race_op race{
+      create_basic_sender<>(
+          [&](auto event, auto& op) {
+            if constexpr (event.is_start) {
+              callback = safe_callback<>(op);
+            } else if constexpr (event.is_callback) {
+              op.set_value();
+            } else if constexpr (event.is_stop) {
+              stopping = true;
+              callback_thread = std::thread{[&] {
+                callback();
+                callback_returned = true;
+              }};
+              ctx.lock.wait_for_waiter();
+              op.set_done();
+            }
+          },
+          no_context{},
+          ctx.lock.factory()),
+      ctx};
+
+  race.start();
+  ctx.stop_source.request_stop();
+  callback_thread.join();
+
+  EXPECT_EQ(1, ctx.completions);
+  EXPECT_EQ(race_context::signal::done, ctx.last);
+  EXPECT_EQ(0, ctx.busy);
+  EXPECT_EQ(std::this_thread::get_id(), ctx.thread);
+}
+
+// With scheduler affinity, the completion deferred to the racing callback is
+// still delivered on the receiver's scheduler, not on the callback's thread.
+TEST_F(
+    create_basic_sender_test,
+    affine_safe_callback_racing_stop_completes_on_scheduler) {
+  race_context ctx;
+  std::function<void()> callback;
+  std::thread callback_thread;
+  std::atomic<bool> stop_returned{false};
+
+  ctx.lock.after_lock = [&, stop_thread{std::this_thread::get_id()}] {
+    if (std::this_thread::get_id() != stop_thread) {
+      wait_for(stop_returned);
+    }
+  };
+
+  race_op race{
+      create_basic_sender<>(
+          [&](auto event, auto& op) {
+            if constexpr (event.is_start) {
+              callback = safe_callback<>(op);
+            } else if constexpr (event.is_callback) {
+              op.set_value();
+            } else if constexpr (event.is_stop) {
+              callback_thread = std::thread{callback};
+              ctx.lock.wait_for_waiter();
+              op.set_done();
+            }
+          },
+          no_context{},
+          ctx.lock.factory(),
+          with_sender_traits<S{.is_always_scheduler_affine = true}>),
+      affine_race_receiver{{&ctx}, context.get_scheduler()},
+      ctx};
+
+  race.start();
+  ctx.stop_source.request_stop();
+  stop_returned = true;
+  const auto callback_thread_id{callback_thread.get_id()};
+  callback_thread.join();
+  ctx.wait_for_completion();
+
+  EXPECT_EQ(1, ctx.completions);
+  EXPECT_EQ(race_context::signal::done, ctx.last);
+  EXPECT_EQ(0, ctx.busy);
+  EXPECT_EQ(context.get_thread_id(), ctx.thread);
+  EXPECT_NE(callback_thread_id, ctx.thread);
+}
+
+TEST_F(
+    create_basic_sender_test, safe_callback_racing_callback_defers_completion) {
+  race_context ctx;
+  std::function<void()> callback, errback;
+  std::thread errback_thread;
+  bool had_errback{false};
+  std::atomic<bool> callback_returned{false};
+
+  ctx.lock.after_lock = [&, callback_thread{std::this_thread::get_id()}] {
+    if (std::this_thread::get_id() != callback_thread) {
+      wait_for(callback_returned);
+    }
+  };
+
+  race_op race{
+      create_basic_sender<>(
+          [&](auto event, auto& op) {
+            if constexpr (event.is_start) {
+              callback = safe_callback<>(op);
+              errback = safe_errback<>(op);
+            } else if constexpr (event.is_callback) {
+              errback_thread = std::thread{errback};
+              ctx.lock.wait_for_waiter();
+              op.set_value();
+            } else if constexpr (event.is_errback) {
+              had_errback = true;
+            }
+          },
+          no_context{},
+          ctx.lock.factory()),
+      ctx};
+
+  race.start();
+  callback();
+  callback_returned = true;
+  const auto errback_thread_id{errback_thread.get_id()};
+  errback_thread.join();
+
+  EXPECT_EQ(1, ctx.completions);
+  EXPECT_EQ(race_context::signal::value, ctx.last);
+  EXPECT_EQ(0, ctx.busy);
+  EXPECT_EQ(errback_thread_id, ctx.thread);
+  EXPECT_FALSE(had_errback);
+}
+
+// Same as above through the C-style interface; the fallback must not delay
+// completion of the receiver.
+TEST_F(
+    create_basic_sender_test,
+    opaque_safe_callback_racing_stop_defers_completion) {
+  using callback_t =
+      basic_sender_opaque_callback_with_fallback<std::function<void()>>;
+
+  race_context ctx;
+  std::optional<callback_t> preserved;
+  std::thread callback_thread;
+  int completions_before_fallback{-1};
+  std::atomic<bool> stop_returned{false};
+
+  ctx.lock.after_lock = [&, stop_thread{std::this_thread::get_id()}] {
+    if (std::this_thread::get_id() != stop_thread) {
+      wait_for(stop_returned);
+    }
+  };
+
+  race_op race{
+      create_basic_sender<>(
+          [&](auto event, auto& op) {
+            if constexpr (event.is_start) {
+              preserved.emplace(safe_callback<>(op, [&] {
+                                  completions_before_fallback = ctx.completions;
+                                }).template opaque<callback_t>());
+            } else if constexpr (event.is_callback) {
+              op.set_value();
+            } else if constexpr (event.is_stop) {
+              callback_thread = std::thread{
+                  [&] { (*preserved->callback())(preserved->context()); }};
+              ctx.lock.wait_for_waiter();
+              op.set_done();
+            }
+          },
+          no_context{},
+          ctx.lock.factory()),
+      ctx};
+
+  race.start();
+  ctx.stop_source.request_stop();
+  stop_returned = true;
+  const auto callback_thread_id{callback_thread.get_id()};
+  callback_thread.join();
+
+  EXPECT_EQ(1, ctx.completions);
+  EXPECT_EQ(race_context::signal::done, ctx.last);
+  EXPECT_EQ(0, ctx.busy);
+  EXPECT_EQ(callback_thread_id, ctx.thread);
+  EXPECT_EQ(1, completions_before_fallback);
+}
+
+TEST_F(create_basic_sender_test, safe_callback_racing_stop_stress) {
+  for (int i{0}; i < 200; ++i) {
+    race_context ctx;
+    std::function<void()> callback;
+
+    race_op race{
+        create_basic_sender<>([&](auto event, auto& op) {
+          if constexpr (event.is_start) {
+            callback = safe_callback<>(op);
+          } else if constexpr (event.is_callback) {
+            op.set_value();
+          } else if constexpr (event.is_stop) {
+            op.set_done();
+          }
+        }),
+        ctx};
+
+    race.start();
+
+    std::atomic<bool> go{false};
+    std::thread callback_thread{[&] {
+      while (!go) {
+        std::this_thread::yield();
+      }
+      callback();
+    }};
+    go = true;
+    ctx.stop_source.request_stop();
+    callback_thread.join();
+
+    EXPECT_EQ(1, ctx.completions);
+  }
+}
+
+#  if !UNIFEX_NO_EXCEPTIONS
+// The exception escaping start() must complete the sender in the same critical
+// section; a stop request waiting for the lock then finds it finished.
+TEST_F(create_basic_sender_test, throwing_start_racing_stop_completes_once) {
+  race_context ctx;
+  std::thread stop_thread;
+  std::atomic<bool> thrown{false}, stop_returned{false};
+  bool stopped{false};
+
+  // Lets the stop request win any race for the lock after the throw.
+  ctx.lock.before_lock = [&, start_thread{std::this_thread::get_id()}] {
+    if (thrown && std::this_thread::get_id() == start_thread) {
+      wait_for(stop_returned);
+    }
+  };
+
+  race_op race{
+      create_basic_sender<>(
+          [&](auto event, auto& /* op */) {
+            if constexpr (event.is_start) {
+              stop_thread = std::thread{[&] {
+                ctx.stop_source.request_stop();
+                stop_returned = true;
+              }};
+              ctx.lock.wait_for_waiter();
+              thrown = true;
+              throw std::runtime_error("start failed");
+            } else if constexpr (event.is_stop) {
+              stopped = true;
+            }
+          },
+          no_context{},
+          ctx.lock.factory()),
+      ctx};
+
+  race.start();
+  stop_thread.join();
+
+  EXPECT_EQ(1, ctx.completions);
+  EXPECT_EQ(race_context::signal::error, ctx.last);
+  EXPECT_THROW(std::rethrow_exception(ctx.error), std::runtime_error);
+  EXPECT_FALSE(stopped);
+}
+
+TEST_F(
+    create_basic_sender_test,
+    throwing_start_racing_safe_callback_completes_once) {
+  race_context ctx;
+  std::thread callback_thread;
+  std::atomic<bool> thrown{false}, callback_returned{false};
+  bool had_callback{false};
+
+  // Lets the callback win any race for the lock after the throw.
+  ctx.lock.before_lock = [&, start_thread{std::this_thread::get_id()}] {
+    if (thrown && std::this_thread::get_id() == start_thread) {
+      wait_for(callback_returned);
+    }
+  };
+
+  race_op race{
+      create_basic_sender<>(
+          [&](auto event, auto& op) {
+            if constexpr (event.is_start) {
+              callback_thread = std::thread{[&, callback{safe_callback<>(op)}] {
+                callback();
+                callback_returned = true;
+              }};
+              ctx.lock.wait_for_waiter();
+              thrown = true;
+              throw std::runtime_error("start failed");
+            } else if constexpr (event.is_callback) {
+              had_callback = true;
+              op.set_value();
+            }
+          },
+          no_context{},
+          ctx.lock.factory()),
+      ctx};
+
+  race.start();
+  callback_thread.join();
+
+  EXPECT_EQ(1, ctx.completions);
+  EXPECT_EQ(race_context::signal::error, ctx.last);
+  EXPECT_THROW(std::rethrow_exception(ctx.error), std::runtime_error);
+  EXPECT_EQ(0, ctx.busy);
+  EXPECT_FALSE(had_callback);
 }
 #  endif
 

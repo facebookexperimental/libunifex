@@ -413,11 +413,17 @@ convenience of the user.
 * `safe_callback<ResultTypes...>(op)` and `safe_errback<ErrorTypes...>(op)` return
 callables that are safe to invoke even after the sender has completed and its
 operation state has potentially been destroyed; they rely on `std::weak_ptr` to
-an internal reference allocated on heap.
+an internal reference allocated on heap. A safe callback that is already executing
+when the sender completes on another thread (e.g. due to a stop request) keeps the
+operation state alive until it has released the internal lock, before its fallback,
+if any, is invoked. The receiver is then completed by whichever of the two threads
+is the last to release the operation, so possibly by the callback's thread.
 
 * `unsafe_callback<ResultTypes...>(op)` and `unsafe_errback<ErrorTypes...>(op)`
-return callables that MUST NOT be invoked after the sender has completed; they do
-not introduce any additional cost beyond call forwarding.
+return callables that MUST NOT be invoked after the sender has completed, nor
+concurrently with its completion on another thread (e.g. when `stop()` completes
+the sender while the callback is waiting for the lock); they do not introduce any
+additional cost beyond call forwarding.
 
 In order to pass callbacks into a C-style asynchronous API accepting a raw function
 pointer along with a `void*` context pointer, any of the four callables also provide
