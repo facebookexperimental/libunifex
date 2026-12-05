@@ -16,6 +16,7 @@
 
 #include <unifex/v2/async_manual_reset_event.hpp>
 
+#include <unifex/any_scheduler.hpp>
 #include <unifex/inline_scheduler.hpp>
 #include <unifex/inplace_stop_token.hpp>
 #include <unifex/sender_concepts.hpp>
@@ -193,6 +194,61 @@ TEST_F(
   EXPECT_CALL(receiverImpl, set_error(_)).Times(0);
 
   start(op);
+}
+
+TEST_F(
+    async_manual_reset_event_v2_test,
+    ready_wait_releases_type_erased_reschedule_operation) {
+  unifex::any_scheduler erasedScheduler{scheduler};
+  async_manual_reset_event evt{true};
+
+  auto op = connect(
+      with_query_value(evt.async_wait(), get_scheduler, erasedScheduler),
+      std::move(receiver));
+  EXPECT_CALL(receiverImpl, set_value()).Times(1);
+  EXPECT_CALL(receiverImpl, set_error(_)).Times(0);
+
+  start(op);
+}
+
+TEST_F(
+    async_manual_reset_event_v2_test,
+    signalled_wait_releases_type_erased_reschedule_operation) {
+  unifex::any_scheduler erasedScheduler{scheduler};
+  async_manual_reset_event evt;
+
+  auto op = connect(
+      with_query_value(evt.async_wait(), get_scheduler, erasedScheduler),
+      std::move(receiver));
+  EXPECT_CALL(receiverImpl, set_value()).Times(0);
+  EXPECT_CALL(receiverImpl, set_error(_)).Times(0);
+
+  start(op);
+
+  EXPECT_CALL(receiverImpl, set_value()).Times(1);
+  evt.set();
+}
+
+TEST_F(
+    async_manual_reset_event_v2_test,
+    cancelled_wait_completes_done_with_type_erased_scheduler) {
+  unifex::any_scheduler erasedScheduler{scheduler};
+  async_manual_reset_event evt;
+  inplace_stop_source stopSource;
+  stoppable_mock_receiver recv{scheduler, stopSource};
+  auto& impl = *recv.impl;
+
+  auto op = connect(
+      with_query_value(evt.async_wait(), get_scheduler, erasedScheduler),
+      std::move(recv));
+  EXPECT_CALL(impl, set_value()).Times(0);
+  EXPECT_CALL(impl, set_error(_)).Times(0);
+  EXPECT_CALL(impl, set_done()).Times(0);
+
+  start(op);
+
+  EXPECT_CALL(impl, set_done()).Times(1);
+  stopSource.request_stop();
 }
 
 #if !UNIFEX_NO_EXCEPTIONS
