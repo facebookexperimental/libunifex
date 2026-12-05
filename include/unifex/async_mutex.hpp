@@ -15,4 +15,4 @@
  */
 #pragma once
 
-#include <unifex/v1/async_mutex.hpp>
+#include <unifex/v1/async_mutex.hpp>  // IWYU pragma: export

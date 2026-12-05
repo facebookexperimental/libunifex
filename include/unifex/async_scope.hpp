@@ -15,4 +15,4 @@
  */
 #pragma once
 
-#include <unifex/v1/async_scope.hpp>
+#include <unifex/v1/async_scope.hpp>  // IWYU pragma: export
