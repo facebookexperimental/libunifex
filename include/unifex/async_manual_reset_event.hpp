@@ -15,4 +15,4 @@
  */
 #pragma once
 
-#include <unifex/v1/async_manual_reset_event.hpp>
+#include <unifex/v1/async_manual_reset_event.hpp>  // IWYU pragma: export
