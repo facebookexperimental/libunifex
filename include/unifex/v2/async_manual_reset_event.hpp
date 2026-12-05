@@ -158,6 +158,12 @@ private:
           };
         }
 
+        ~type() {
+          if (reschedule_op_constructed_) {
+            reschedule_op_.destruct();
+          }
+        }
+
         type(type&&) = delete;
 
         void start() noexcept;
@@ -169,6 +175,7 @@ private:
             return unifex::connect(
                 schedule(get_scheduler(receiver_)), reschedule_receiver{*this});
           });
+          reschedule_op_constructed_ = true;
           unifex::start(reschedule_op_.get());
         }
 
@@ -187,6 +194,7 @@ private:
         async_manual_reset_event& evt_;
         Receiver receiver_;
         manual_lifetime<reschedule_op_t> reschedule_op_;
+        bool reschedule_op_constructed_ = false;
       };
     };
 
